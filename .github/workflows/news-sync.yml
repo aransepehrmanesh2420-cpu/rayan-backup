@@ -1,0 +1,47 @@
+name: Sync school news
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: news-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prepare SSH key
+        env:
+          SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/backup_key
+          chmod 600 ~/.ssh/backup_key
+          ssh-keyscan -H "${{ secrets.SERVER_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Trigger news sync on the school server
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+        run: |
+          set -euo pipefail
+          # The secret is read from the server's own .env and never leaves it.
+          ssh -i ~/.ssh/backup_key -o BatchMode=yes root@"$SERVER_HOST" 'bash -s' <<'EOF'
+          set -euo pipefail
+          cd /var/www/rayan-school
+          [ -f .env ] || { echo "NO_ENV_FILE" >&2; exit 1; }
+          S=$(grep '^SYNC_SECRET=' .env | cut -d= -f2)
+          [ -n "$S" ] || { echo "NO_SYNC_SECRET" >&2; exit 1; }
+          code=$(curl -s -o /tmp/sync.json -w "%{http_code}" --max-time 120 \
+            "http://127.0.0.1:3000/api/news/sync?secret=$S")
+          echo "HTTP:$code"
+          head -c 300 /tmp/sync.json
+          if [ "$code" != "200" ]; then
+            echo "sync failed (can be a temporary upstream outage of the medu site)"
+          fi
+          EOF
