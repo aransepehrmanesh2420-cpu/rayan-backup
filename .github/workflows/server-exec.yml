@@ -1,0 +1,33 @@
+name: Server exec
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "دستوری که روی سرور اجرا می‌شود"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  exec:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prepare SSH key
+        env:
+          SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/backup_key
+          chmod 600 ~/.ssh/backup_key
+          ssh-keyscan -H "${{ secrets.SERVER_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Run command on server
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          REMOTE_CMD: ${{ inputs.command }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$REMOTE_CMD" | ssh -i ~/.ssh/backup_key -o BatchMode=yes root@"$SERVER_HOST" 'bash -s'
