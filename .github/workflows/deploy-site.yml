@@ -1,0 +1,68 @@
+name: Deploy site to server
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prepare SSH keys
+        env:
+          SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SRC_KEY: ${{ secrets.SRC_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/backup_key
+          printf '%s\n' "$SRC_KEY" > ~/.ssh/src_key
+          chmod 600 ~/.ssh/backup_key ~/.ssh/src_key
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          ssh-keyscan -H "${{ secrets.SERVER_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Fetch source
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/src
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/src_key -o BatchMode=yes" \
+            git clone --depth 1 git@github.com:aransepehrmanesh2420-cpu/rayan-asli.git /tmp/src
+          git -C /tmp/src log --oneline -1
+
+      - name: Pack source (no secrets)
+        run: |
+          set -euo pipefail
+          tar --exclude=node_modules --exclude=.next --exclude=.git --exclude=.env --exclude=tsconfig.tsbuildinfo -czf /tmp/site.tar.gz -C /tmp/src .
+
+      - name: Deploy over SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+        run: |
+          set -euo pipefail
+          scp -i ~/.ssh/backup_key -o BatchMode=yes /tmp/site.tar.gz root@"$SERVER_HOST":/tmp/site.tar.gz
+          ssh -i ~/.ssh/backup_key -o BatchMode=yes root@"$SERVER_HOST" 'bash -s' <<'EOF'
+          set -e
+          cd /var/www/rayan-school
+          tar xzf /tmp/site.tar.gz
+          npm install --no-audit --no-fund > /tmp/npmi.log 2>&1 || { tail -20 /tmp/npmi.log; exit 1; }
+          npx prisma db push --skip-generate > /tmp/dbpush.log 2>&1 || { tail -20 /tmp/dbpush.log; exit 1; }
+          echo "DBPUSH:0"
+          set -a; . /var/www/rayan-school/.env; set +a
+          npx prisma db execute --file prisma/fix-settings.sql --schema prisma/schema.prisma || echo "SETTINGSFIX_SKIP"
+          npx prisma db execute --file prisma/sync-reference-articles.sql --schema prisma/schema.prisma || echo "ARTICLESYNC_SKIP"
+          npx prisma db execute --file prisma/fix-article-covers.sql --schema prisma/schema.prisma || echo "COVERFIX_SKIP"
+          npx prisma db execute --file prisma/add-articles-1404.sql --schema prisma/schema.prisma || echo "NEWARTICLES_SKIP"
+          npx prisma db execute --file prisma/cleanup-legacy-subjects.sql --schema prisma/schema.prisma || echo "SUBJECTCLEANUP_SKIP"
+          node -e 'const {PrismaClient}=require("@prisma/client");const p=new PrismaClient();p.subject.count().then(c=>{console.log("SUBJECTS_COUNT:"+c);return p.$disconnect()}).catch(e=>{console.error("SUBJECTS_COUNT_ERR:"+e.message);process.exitCode=1;return p.$disconnect()})'
+          npm run build > /tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }
+          echo "BUILD:0"
+          pm2 restart rayan-school --update-env >/dev/null 2>&1 || pm2 start npm --name rayan-school -- start
+          sleep 6
+          for P in / /login /news /guide /control; do
+            echo "$P:$(curl -sk -o /dev/null -w '%{http_code}' https://185.27.45.17$P)"
+          done
+          echo "LOCAL_HOME:$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/)"
+          echo "LOCAL_STAFF:$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/staff)"
+          echo "STAFF_CARD:$(curl -s http://127.0.0.1:3000/staff | grep -c 'محمدرضا خسروی')"
+          echo "BODY_LIMIT_SETTING:$(grep -c 'bodySizeLimit' /var/www/rayan-school/next.config.ts)"
+          pm2 ls | grep rayan
+          EOF
